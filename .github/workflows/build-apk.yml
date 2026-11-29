@@ -1,3 +1,4 @@
+
 name: Build Daya AI Pro APK
 
 on:
@@ -27,15 +28,39 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
 
       - name: Buat struktur Android
         run: flutter create --platforms=android --project-name daya_ai_pro .
 
-      - name: Ambil dependensi
-        run: flutter pub get
+      - name: Cache Gradle dan Pub
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.pub-cache
+          key: daya-ai-${{ runner.os }}-${{ hashFiles('pubspec.lock', '**/gradle-wrapper.properties', '**/*.gradle*') }}
+          restore-keys: |
+            daya-ai-${{ runner.os }}-
 
-      - name: Build APK
-        run: flutter build apk --debug
+      - name: Ambil dependensi
+        run: |
+          for i in 1 2 3; do
+            flutter pub get && break
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            echo "Percobaan $i gagal. Menunggu sebelum mencoba lagi..."
+            sleep $((i * 30))
+          done
+
+      - name: Build APK dengan retry
+        run: |
+          for i in 1 2 3; do
+            flutter build apk --debug && exit 0
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            echo "Build gagal. Menunggu sebelum mencoba lagi..."
+            sleep $((i * 60))
+          done
 
       - name: Simpan APK
         uses: actions/upload-artifact@v4
@@ -43,3 +68,4 @@ jobs:
           name: daya-ai-pro-apk
           path: build/app/outputs/flutter-apk/app-debug.apk
           if-no-files-found: error
+          retention-days: 7
