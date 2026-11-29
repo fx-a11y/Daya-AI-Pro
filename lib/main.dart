@@ -589,7 +589,7 @@ class BacktestEngine {
 class BacktestPage extends StatefulWidget { const BacktestPage({super.key}); @override State<BacktestPage> createState()=>_BacktestPageState(); }
 class _BacktestPageState extends State<BacktestPage> {
   final api=ApiService(); final symbolCtrl=TextEditingController(text:'BBCA');
-  String market='BEI'; bool loading=false; String error=''; BacktestResult? result; int barsCount=0;
+  String market='BEI'; String strategy='Teknikal'; bool loading=false; String error=''; BacktestResult? result; int barsCount=0;
   Future<List<Map<String,dynamic>>> _usHistory(String ticker) async {
     final encoded=Uri.encodeComponent(ticker.toUpperCase());
     final uri=Uri.parse('https://query1.finance.yahoo.com/v8/finance/chart/$encoded?range=5y&interval=1d&events=history');
@@ -608,6 +608,7 @@ class _BacktestPageState extends State<BacktestPage> {
   }
   Future<void> runBacktest() async {
     final ticker=symbolCtrl.text.trim().toUpperCase(); if(ticker.isEmpty)return;
+    if(strategy=='8 Pilar') { setState(()=>error='Mode 8 Pilar belum dapat dijalankan secara valid: arsip historis point-in-time untuk fundamental, berita, flow, indeks/sektor, makro, dan corporate action belum terhubung. Backtest tidak akan mengarang skor atau memakai data masa kini untuk masa lalu.'); return; }
     setState(()=>{loading=true,error='',result=null,barsCount=0});
     try {
       final rows=market=='BEI'?await api.daily(ticker):await _usHistory(ticker);
@@ -622,9 +623,11 @@ class _BacktestPageState extends State<BacktestPage> {
     _panel(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
       const Text('PILIH PASAR',style:TextStyle(color:teal,fontWeight:FontWeight.w900,fontSize:11)),const SizedBox(height:8),
       SegmentedButton<String>(segments:const [ButtonSegment(value:'BEI',label:Text('BEI')),ButtonSegment(value:'AS',label:Text('Amerika'))],selected:{market},onSelectionChanged:(v)=>setState(()=>market=v.first)),
+      const SizedBox(height:12),const Text('METODE PENGUJIAN',style:TextStyle(color:teal,fontWeight:FontWeight.w900,fontSize:11)),
+      const SizedBox(height:8),DropdownButtonFormField<String>(value:strategy,decoration:const InputDecoration(border:OutlineInputBorder(),labelText:'Pilih strategi'),items:const [DropdownMenuItem(value:'Teknikal',child:Text('A • Teknikal saja')),DropdownMenuItem(value:'8 Pilar',child:Text('B • Screening lengkap 8 Pilar (persiapan)'))],onChanged:(v)=>setState(()=>strategy=v??'Teknikal')),
       const SizedBox(height:12),TextField(controller:symbolCtrl,textCapitalization:TextCapitalization.characters,decoration:InputDecoration(labelText:market=='BEI'?'Kode saham (contoh BBCA)':'Ticker AS (contoh AAPL)',hintText:market=='BEI'?'BBCA':'AAPL',border:const OutlineInputBorder())),
-      const SizedBox(height:12),SizedBox(width:double.infinity,child:FilledButton.icon(onPressed:loading?null:runBacktest,icon:loading?const SizedBox(width:16,height:16,child:CircularProgressIndicator(strokeWidth:2)):const Icon(Icons.play_arrow),label:Text(loading?'Menjalankan backtest...':'Jalankan backtest 5 tahun'))),
-      const SizedBox(height:8),const Text('Strategi: close > EMA20 > EMA50 > EMA200, RSI 50–70. Entry candle berikutnya; SL 1,5 ATR; TP 3 ATR (target 2R); maksimum 20 candle. Jika TP dan SL tersentuh pada candle yang sama, SL dihitung lebih dulu.',style:TextStyle(color:muted,fontSize:10,height:1.5)),
+      const SizedBox(height:12),SizedBox(width:double.infinity,child:FilledButton.icon(onPressed:loading?null:runBacktest,icon:loading?const SizedBox(width:16,height:16,child:CircularProgressIndicator(strokeWidth:2)):const Icon(Icons.play_arrow),label:Text(loading?'Menjalankan backtest...':strategy=='Teknikal'?'Jalankan backtest 5 tahun':'Periksa kesiapan 8 Pilar'))),
+      const SizedBox(height:8),const Text('Mode A saat ini: close > EMA20 > EMA50 > EMA200, RSI 50–70; entry candle berikutnya; SL 1,5 ATR; TP 3 ATR; maksimum 20 candle. Mode B (8 Pilar) belum aktif sampai arsip historis point-in-time tersedia untuk seluruh pilar. Tidak ada skor yang diisi dengan perkiraan.',style:TextStyle(color:muted,fontSize:10,height:1.5)),
     ])),
     if(error.isNotEmpty) InfoBox(error),
     if(result!=null)...[
