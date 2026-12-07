@@ -271,6 +271,73 @@ StockAnalysis analyzeDaily(Map<String,dynamic> instrument, List<Map<String,dynam
     antiChaseReason:antiChaseReason,bars:bars.length,signalDate:date,validUntil:date==null?null:_addWeekdays(date,5));
 }
 
+
+// Analisis teknikal saham AS: mempertahankan aturan lama yang juga dipakai
+// Backtest AS (EMA20 > EMA50 > EMA200, harga di atas EMA20, RSI 50-70).
+StockAnalysis analyzeUsDaily(String symbol, List<Map<String,dynamic>> bars) {
+  final clean = bars.map((b) => {
+    'open': numVal(b['open']),
+    'high': numVal(b['high']),
+    'low': numVal(b['low']),
+    'close': numVal(b['close']),
+    'volume': numVal(b['volume']),
+    'date': _barDate(b),
+  }).where((b) {
+    final o=b['open'] as double, h=b['high'] as double;
+    final l=b['low'] as double, c=b['close'] as double;
+    return o>0 && h>0 && l>0 && c>0 && h>=l && h>=o && h>=c && l<=o && l<=c;
+  }).toList();
+
+  if (clean.length < 220) {
+    throw Exception('Data AS hanya ${clean.length} candle valid. Minimal 220 candle harian diperlukan untuk EMA200.');
+  }
+
+  final closes=clean.map((b)=>b['close'] as double).toList();
+  final close=closes.last;
+  final e20=ema(closes,20), e50=ema(closes,50), e200=ema(closes,200);
+  final strength=rsi(closes);
+  final ranges=<double>[];
+  for (int i=max(1,clean.length-14); i<clean.length; i++) {
+    final h=clean[i]['high'] as double, l=clean[i]['low'] as double;
+    final prev=clean[i-1]['close'] as double;
+    ranges.add(max(h-l,max((h-prev).abs(),(l-prev).abs())).toDouble());
+  }
+  final atr=ranges.isEmpty?0.0:ranges.reduce((a,b)=>a+b)/ranges.length;
+  final volume=clean.last['volume'] as double;
+  final volumeSlice=clean.skip(max(0,clean.length-20)).map((b)=>b['volume'] as double).where((v)=>v>0).toList();
+  final avgVolume=volumeSlice.isEmpty?0.0:volumeSlice.reduce((a,b)=>a+b)/volumeSlice.length;
+  final rvol=avgVolume>0?volume/avgVolume:0.0;
+  final setup=close>e20 && e20>e50 && e50>e200 && strength>=50 && strength<=70;
+  final previous=closes.length>1?closes[closes.length-2]:close;
+  final change=previous>0?(close-previous)/previous*100:0.0;
+  final entry=setup?close:0.0;
+  final sl=setup?entry-1.5*atr:0.0;
+  final tp1=setup?entry+3*atr:0.0;
+  final score=(
+    (close>e20?20:0)+(e20>e50?20:0)+(e50>e200?20:0)+
+    (strength>=50&&strength<=70?20:strength>70?8:0)+
+    (rvol>=1.5?20:rvol>=1?10:0)
+  ).toDouble();
+  final date=clean.last['date'] as DateTime?;
+  final reason=setup
+      ? 'Metode teknikal AS lama terpenuhi: harga > EMA20 > EMA50 > EMA200 dan RSI14 berada pada 50–70.'
+      : 'Belum memenuhi seluruh aturan teknikal AS lama. Tidak ada sinyal BUY SETUP.';
+  return StockAnalysis(
+    symbol:symbol, name:symbol, signal:setup?'BUY SETUP':'WAIT',
+    reason:reason, close:close, changePct:change, score:score, rsi:strength,
+    ema20:e20, ema50:e50, ema200:e200, atr:atr, volume:volume,
+    avgVolume20:avgVolume, rvol:rvol, entry:entry, entryLow:entry,
+    entryHigh:entry, tp1:tp1, tp2:setup?entry+4.5*atr:0,
+    tp3:setup?entry+6*atr:0, sl:sl,
+    rr1:setup?2:0, rr2:setup?3:0, rr3:setup?4:0,
+    trendReason:reason,
+    momentumReason:'RSI14 ${strength.toStringAsFixed(1)} • RVOL ${rvol.toStringAsFixed(2)}x.',
+    riskReason:'ATR14 \$${atr.toStringAsFixed(2)}; acuan SL 1,5 ATR dan TP1 3 ATR.',
+    antiChase:false, antiChaseReason:'', bars:clean.length,
+    signalDate:date, validUntil:date==null?null:_addWeekdays(date,5),
+  );
+}
+
 class GeminiService {
   static const _storage = FlutterSecureStorage();
   Future<String?> getKey() => _storage.read(key: 'gemini_api_key');
@@ -571,7 +638,7 @@ class _BacktestPageState extends State<BacktestPage> {
     for(int i=0;i<ts.length;i++) {
       final o=quote['open'][i], h=quote['high'][i], l=quote['low'][i], c=quote['close'][i];
       if(o==null||h==null||l==null||c==null) continue;
-      out.add({'date':DateTime.fromMillisecondsSinceEpoch((ts[i] as num).toInt()*1000).toIso8601String(),'open':o,'high':h,'low':l,'close':c});
+      out.add({'date':DateTime.fromMillisecondsSinceEpoch((ts[i] as num).toInt()*1000).toIso8601String(),'open':o,'high':h,'low':l,'close':c,'volume':quote['volume']?[i]??0});
     }
     return out;
   }
@@ -1000,12 +1067,170 @@ class USStockDetailPage extends StatelessWidget {
   }
 }
 
-class AnalysisPage extends StatefulWidget { const AnalysisPage({super.key}); @override State<AnalysisPage> createState()=>_AnalysisPageState(); }
-class _AnalysisPageState extends State<AnalysisPage>{final api=ApiService();final ctrl=TextEditingController();bool loading=false;StockAnalysis? result;String error='';
- Future<void> run() async {final symbol=ctrl.text.trim().toUpperCase();if(!RegExp(r'^[A-Z]{4}$').hasMatch(symbol)){setState(()=>error='Masukkan kode saham 4 huruf, misalnya BBCA.');return;}setState(()=>{loading=true,error='',result=null});try{final bars=await api.daily(symbol);final inst={'symbol':symbol,'name':symbol,'last':bars.isNotEmpty?bars.last['close']:0,'change_pct':0};final a=analyzeDaily(inst,bars);setState(()=>result=a);}catch(e){setState(()=>error=e.toString().replaceFirst('Exception: ',''));}finally{if(mounted)setState(()=>loading=false);}}
- @override void dispose(){ctrl.dispose();super.dispose();}
- @override Widget build(BuildContext context)=>ListView(padding:const EdgeInsets.all(18),children:[const PageTitle(title:'Analisis Saham',subtitle:'Analisis teknikal historis harian dari API'),const SizedBox(height:14),TextField(controller:ctrl,textCapitalization:TextCapitalization.characters,decoration:const InputDecoration(prefixIcon:Icon(Icons.search),hintText:'Masukkan kode saham, contoh BBCA',filled:true,fillColor:panel,border:OutlineInputBorder(borderSide:BorderSide.none))),const SizedBox(height:10),FilledButton.icon(onPressed:loading?null:run,icon:const Icon(Icons.auto_awesome),label:Text(loading?'Mengambil data harian...':'Analisis saham')),
- if(error.isNotEmpty) InfoBox(error),if(result!=null) ...[const SizedBox(height:16),_panel(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Row(children:[Expanded(child:Text('${result!.symbol} • ${result!.name}',style:const TextStyle(fontSize:18,fontWeight:FontWeight.w800))),Text(result!.signal,style:TextStyle(color:result!.signal=='WATCHLIST KUAT'?green:amber,fontWeight:FontWeight.w900))]),const SizedBox(height:12),Text('Penutupan terakhir: ${money(result!.close)}'),Text('Skor teknikal harian: ${result!.score.toStringAsFixed(0)}/100'),Text('RSI 14: ${result!.rsi.toStringAsFixed(1)}'),Text('EMA20: ${money(result!.ema20)}'),Text('EMA50: ${money(result!.ema50)}'),Text('Jumlah candle: ${result!.bars}'),const Divider(color:panel2),Text(result!.reason,style:const TextStyle(color:Colors.white70,height:1.5))])),const InfoBox('Ini analisis timeframe harian (EOD), bukan rekomendasi BUY. Tidak menghasilkan Entry/TP/SL scalping karena paket Free tidak memiliki candle 5 menit.')],const SizedBox(height:16),const InfoBox('Setiap analisis saham menggunakan satu hit API. Hindari mengulang permintaan berlebihan karena kuota hanya 500 hit per bulan.')]);}
+
+class AnalysisPage extends StatefulWidget {
+  const AnalysisPage({super.key});
+  @override State<AnalysisPage> createState()=>_AnalysisPageState();
+}
+
+class _AnalysisPageState extends State<AnalysisPage> {
+  final api=ApiService();
+  final ctrl=TextEditingController();
+  String market='BEI';
+  bool loading=false;
+  StockAnalysis? result;
+  String error='';
+
+  Future<List<Map<String,dynamic>>> _usHistory(String ticker) async {
+    final encoded=Uri.encodeComponent(ticker.toUpperCase());
+    final uri=Uri.parse('https://query1.finance.yahoo.com/v8/finance/chart/$encoded?range=5y&interval=1d&events=history');
+    final res=await http.get(uri,headers:{'User-Agent':'Mozilla/5.0'})
+        .timeout(const Duration(seconds:35));
+    if(res.statusCode!=200) {
+      throw Exception('Data historis saham AS gagal dimuat (HTTP ${res.statusCode}).');
+    }
+    final decoded=jsonDecode(res.body);
+    final root=decoded is Map?decoded['chart']:null;
+    if(root is! Map || root['result'] is! List || (root['result'] as List).isEmpty) {
+      final apiError=root is Map?root['error']:null;
+      final message=apiError is Map?(apiError['description']??'Ticker tidak ditemukan'):'Respons data tidak valid';
+      throw Exception('Data saham AS tidak tersedia: $message.');
+    }
+    final data=(root['result'] as List).first as Map;
+    final indicators=data['indicators'] as Map;
+    final quote=(indicators['quote'] as List).first as Map;
+    final ts=data['timestamp'] as List;
+    final out=<Map<String,dynamic>>[];
+    for(int i=0;i<ts.length;i++) {
+      final o=(quote['open'] as List)[i], h=(quote['high'] as List)[i];
+      final l=(quote['low'] as List)[i], c=(quote['close'] as List)[i];
+      if(o==null||h==null||l==null||c==null) continue;
+      final volumes=quote['volume'] as List?;
+      out.add({
+        'date':DateTime.fromMillisecondsSinceEpoch((ts[i] as num).toInt()*1000).toIso8601String(),
+        'open':o,'high':h,'low':l,'close':c,
+        'volume':volumes!=null&&i<volumes.length?(volumes[i]??0):0,
+      });
+    }
+    return out;
+  }
+
+  Future<void> run() async {
+    final symbol=ctrl.text.trim().toUpperCase();
+    if(market=='BEI'&&!RegExp(r'^[A-Z]{4}$').hasMatch(symbol)) {
+      setState(()=>error='Masukkan kode saham BEI 4 huruf, misalnya BBCA.');
+      return;
+    }
+    if(market=='AS'&&!RegExp(r'^[A-Z][A-Z0-9.-]{0,9}$').hasMatch(symbol)) {
+      setState(()=>error='Masukkan ticker AS yang valid, misalnya AAPL, MSFT, atau BRK-B.');
+      return;
+    }
+    setState(()=>{loading=true,error='',result=null});
+    try {
+      final bars=market=='BEI'?await api.daily(symbol):await _usHistory(symbol);
+      final analysis=market=='BEI'
+          ?analyzeDaily({'symbol':symbol,'name':symbol,'last':bars.isNotEmpty?bars.last['close']:0,'change_pct':0},bars)
+          :analyzeUsDaily(symbol,bars);
+      if(mounted)setState(()=>result=analysis);
+    } catch(e) {
+      if(mounted)setState(()=>error=e.toString().replaceFirst('Exception: ',''));
+    } finally {
+      if(mounted)setState(()=>loading=false);
+    }
+  }
+
+  @override void dispose(){ctrl.dispose();super.dispose();}
+
+  @override Widget build(BuildContext context)=>ListView(
+    padding:const EdgeInsets.all(18),
+    children:[
+      const PageTitle(title:'Analisis Saham',subtitle:'Analisis teknikal harian untuk BEI dan Amerika'),
+      const SizedBox(height:14),
+      _panel(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+        const Text('PILIH PASAR',style:TextStyle(color:teal,fontWeight:FontWeight.w900,fontSize:11)),
+        const SizedBox(height:8),
+        SegmentedButton<String>(
+          segments:const [
+            ButtonSegment(value:'BEI',label:Text('BEI')),
+            ButtonSegment(value:'AS',label:Text('Amerika')),
+          ],
+          selected:{market},
+          onSelectionChanged:(v){
+            setState((){
+              market=v.first;
+              result=null;
+              error='';
+              ctrl.clear();
+            });
+          },
+        ),
+        const SizedBox(height:12),
+        TextField(
+          controller:ctrl,
+          textCapitalization:TextCapitalization.characters,
+          autocorrect:false,
+          decoration:InputDecoration(
+            prefixIcon:const Icon(Icons.search),
+            hintText:market=='BEI'?'Kode saham, contoh BBCA':'Ticker AS, contoh AAPL atau MSFT',
+            filled:true,fillColor:panel,border:const OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height:10),
+        SizedBox(width:double.infinity,child:FilledButton.icon(
+          onPressed:loading?null:run,
+          icon:loading?const SizedBox(width:16,height:16,child:CircularProgressIndicator(strokeWidth:2)):const Icon(Icons.auto_awesome),
+          label:Text(loading?'Mengambil data historis...':'Analisis saham'),
+        )),
+        const SizedBox(height:8),
+        Text(
+          market=='BEI'
+            ?'BEI: metode teknikal adaptif yang sama dengan Screener dan Backtest BEI.'
+            :'AS: metode teknikal lama dipertahankan (EMA20 > EMA50 > EMA200, harga di atas EMA20, RSI14 50–70). Data harian historis Yahoo Finance.',
+          style:const TextStyle(color:muted,fontSize:10,height:1.5),
+        ),
+      ])),
+      if(error.isNotEmpty) InfoBox(error),
+      if(result!=null)...[
+        const SizedBox(height:14),
+        _panel(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+          Row(children:[
+            Expanded(child:Text('${result!.symbol} • ${result!.name}',style:const TextStyle(fontSize:18,fontWeight:FontWeight.w800))),
+            Text(result!.signal,style:TextStyle(color:result!.signal=='BUY SETUP'?green:amber,fontWeight:FontWeight.w900)),
+          ]),
+          const SizedBox(height:12),
+          Text('Harga penutupan: ${market=='AS'?'\\$':''}${result!.close.toStringAsFixed(2)}'),
+          Text('Perubahan harian: ${result!.changePct>=0?'+':''}${result!.changePct.toStringAsFixed(2)}%'),
+          Text('Skor teknikal: ${result!.score.toStringAsFixed(0)}/100'),
+          Text('RSI 14: ${result!.rsi.toStringAsFixed(1)}'),
+          Text('EMA20: ${market=='AS'?'\\$':''}${result!.ema20.toStringAsFixed(2)}'),
+          Text('EMA50: ${market=='AS'?'\\$':''}${result!.ema50.toStringAsFixed(2)}'),
+          Text('EMA200: ${market=='AS'?'\\$':''}${result!.ema200.toStringAsFixed(2)}'),
+          Text('ATR14: ${market=='AS'?'\\$':''}${result!.atr.toStringAsFixed(2)}'),
+          if(market=='AS') Text('RVOL: ${result!.rvol.toStringAsFixed(2)}x'),
+          Text('Jumlah candle valid: ${result!.bars}'),
+          if(result!.signalDate!=null) Text('Tanggal data terakhir: ${result!.signalDate!.toIso8601String().substring(0,10)}'),
+          const Divider(color:panel2),
+          Text(result!.reason,style:const TextStyle(color:Colors.white70,height:1.5)),
+          if(market=='AS'&&result!.signal=='BUY SETUP')...[
+            const SizedBox(height:10),
+            const Text('LEVEL REFERENSI (USD)',style:TextStyle(color:teal,fontWeight:FontWeight.w900)),
+            Text('Entry referensi: \\$${result!.entry.toStringAsFixed(2)}'),
+            Text('Stop Loss: \\$${result!.sl.toStringAsFixed(2)}'),
+            Text('Take Profit 1: \\$${result!.tp1.toStringAsFixed(2)}'),
+            Text('Take Profit 2: \\$${result!.tp2.toStringAsFixed(2)}'),
+            Text('Take Profit 3: \\$${result!.tp3.toStringAsFixed(2)}'),
+          ],
+        ])),
+        const SizedBox(height:8),
+        InfoBox(market=='AS'
+          ?'Analisis AS memakai candle harian historis dan mempertahankan aturan teknikal lama. Harga dapat tertunda; level hanya referensi, bukan harga real-time atau rekomendasi beli. Data Yahoo Finance dapat berubah atau tidak tersedia untuk ticker tertentu.'
+          :'Analisis BEI memakai candle harian dari API BEI, bukan harga real-time. Sinyal bukan jaminan profit.'),
+      ],
+      const SizedBox(height:12),
+      const InfoBox('Analisis saham AS pada menu ini berbeda dari Screener AS: masukkan ticker satu per satu untuk menghitung ulang indikator dari riwayat harga.'),
+    ],
+  );
+}
 
 class AlertsPage extends StatefulWidget{const AlertsPage({super.key});@override State<AlertsPage> createState()=>_AlertsPageState();}
 class _AlertsPageState extends State<AlertsPage>{final api=ApiService();bool loading=false;String error='';List<Map<String,dynamic>> rows=[];Future<void> load()async{setState(()=>{loading=true,error=''});try{final d=await api.news();setState(()=>rows=d);}catch(e){setState(()=>error=e.toString().replaceFirst('Exception: ',''));}finally{if(mounted)setState(()=>loading=false);}}
