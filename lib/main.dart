@@ -144,15 +144,41 @@ double ema(List<double> values, int period) {
   for (final v in values.skip(period)) { result = v * k + result * (1-k); }
   return result;
 }
-double rsi(List<double> values, [int period = 14]) {
+// RSI Wilder: seed dengan rata-rata 14 perubahan pertama, lalu smoothing Wilder.
+double rsiWilder(List<double> values, [int period = 14]) {
   if (values.length <= period) return 50;
-  double gains = 0, losses = 0;
-  for (int i = values.length-period; i < values.length; i++) {
-    final d = values[i] - values[i-1]; if (d >= 0) gains += d; else losses -= d;
+  double gain = 0, loss = 0;
+  for (int i = 1; i <= period; i++) {
+    final d = values[i] - values[i - 1];
+    if (d > 0) gain += d; else loss -= d;
   }
-  if (losses == 0) return 100;
-  final rs = (gains/period) / (losses/period);
-  return 100 - (100/(1+rs));
+  gain /= period; loss /= period;
+  for (int i = period + 1; i < values.length; i++) {
+    final d = values[i] - values[i - 1];
+    gain = (gain * (period - 1) + (d > 0 ? d : 0)) / period;
+    loss = (loss * (period - 1) + (d < 0 ? -d : 0)) / period;
+  }
+  if (loss == 0) return gain == 0 ? 50 : 100;
+  if (gain == 0) return 0;
+  final rs = gain / loss;
+  return 100 - (100 / (1 + rs));
+}
+
+double atrWilder(List<Map<String,dynamic>> bars, [int period = 14]) {
+  if (bars.length <= period) return 0;
+  final tr = <double>[];
+  for (int i = 1; i < bars.length; i++) {
+    final h = numVal(bars[i]['high']), l = numVal(bars[i]['low']);
+    final prev = numVal(bars[i - 1]['close']);
+    if (h <= 0 || l <= 0 || prev <= 0) continue;
+    tr.add(max(h - l, max((h - prev).abs(), (l - prev).abs())).toDouble());
+  }
+  if (tr.length < period) return 0;
+  var value = tr.take(period).reduce((a,b) => a+b) / period;
+  for (final next in tr.skip(period)) {
+    value = ((value * (period - 1)) + next) / period;
+  }
+  return value;
 }
 DateTime? _barDate(Map<String, dynamic> bar) {
   for (final key in ['date', 'datetime', 'trading_date', 'timestamp', 'time']) {
@@ -203,16 +229,8 @@ BeiTechnicalSignal evaluateBeiTechnical(List<Map<String,dynamic>> source) {
   }).toList();
   final closes=bars.map((b)=>b['close'] as double).toList();
   final close=closes.isEmpty?0.0:closes.last;
-  final e20=ema(closes,20), e50=ema(closes,50), e200=ema(closes,200), strength=rsi(closes);
-  double atr=0;
-  if(bars.length>=15){
-    final tr=<double>[];
-    for(int i=bars.length-14;i<bars.length;i++){
-      final h=bars[i]['high'] as double, l=bars[i]['low'] as double, prev=bars[i-1]['close'] as double;
-      tr.add(max(h-l,max((h-prev).abs(),(l-prev).abs())).toDouble());
-    }
-    atr=tr.reduce((a,b)=>a+b)/tr.length;
-  }
+  final e20=ema(closes,20), e50=ema(closes,50), e200=ema(closes,200), strength=rsiWilder(closes);
+  final atr=atrWilder(bars);
   final volume=bars.isEmpty?0.0:bars.last['volume'] as double;
   final prior=bars.length>=21?bars.skip(bars.length-21).take(20).map((b)=>b['volume'] as double).where((v)=>v>0).toList():<double>[];
   final avgVol=prior.isEmpty?0.0:prior.reduce((a,b)=>a+b)/prior.length;
@@ -228,10 +246,15 @@ BeiTechnicalSignal evaluateBeiTechnical(List<Map<String,dynamic>> source) {
   final momentum=close>e20 && strength>=55 && strength<=78 && rvol>=1.2 && bars.length>=6 && close/(bars[bars.length-6]['close'] as double)-1>=0.035;
   String strategy='WAIT', reason='Belum ada pola adaptif yang memenuhi syarat.';
   bool setup=false;
+  final previousClose=closes.length>1?closes[closes.length-2]:close;
+  final dailyChange=previousClose>0?(close-previousClose)/previousClose*100:0.0;
+  final overextended=atr>0&&e20>0&&close>e20&&(close-e20)>=1.8*atr;
+  final antiChase=dailyChange>=15||overextended||strength>=82;
   if(breakout){strategy='BREAKOUT';setup=true;reason='Penutupan menembus tertinggi 20 candle sebelumnya dengan RVOL minimal 1,3 dan RSI terkonfirmasi.';}
   else if(pullback){strategy='PULLBACK';setup=true;reason='Tren EMA20 di atas EMA50; harga sedang menguji area EMA20/EMA50 dengan RSI pemulihan.';}
   else if(trendSetup){strategy='TREND';setup=true;reason='Harga di atas EMA20 dan EMA50, EMA20 di atas EMA50, momentum RSI mendukung.';}
   else if(momentum){strategy='MOMENTUM';setup=true;reason='Harga menguat di atas EMA20 dengan kenaikan 5 candle, RVOL, dan RSI mendukung.';}
+  if(antiChase&&setup){setup=false;strategy='WAIT';reason='NO TRADE: harga terlalu melonjak atau terlalu jauh dari EMA20 dibanding ATR.';}
   double score=0;
   if(close>e20)score+=15; if(e20>e50)score+=20; if(e200>0&&close>e200)score+=10;
   if(strength>=48&&strength<=70)score+=15; else if(strength>70&&strength<=78)score+=8;
@@ -244,12 +267,15 @@ StockAnalysis analyzeDaily(Map<String,dynamic> instrument, List<Map<String,dynam
   final s=evaluateBeiTechnical(bars);
   final close=s.close>0?s.close:numVal(instrument['last']);
   final valid=s.valid;
-  final entryLow=valid?(close-0.50*s.atr14).clamp(0.01,close).toDouble():0.0;
-  final entryHigh=valid?(close-0.15*s.atr14).clamp(entryLow,close).toDouble():0.0;
-  final entry=valid?(entryLow+entryHigh)/2:0.0;
-  final sl=valid?entryLow-1.2*s.atr14:0.0;
+  // Level referensi Screening dihitung dengan rumus yang sama seperti Backtest.
+  // Harga entry aktual Backtest tetap OPEN candle berikutnya.
+  final entry=valid?close:0.0;
+  final entryLow=entry, entryHigh=entry;
+  final sl=valid?entry-1.5*s.atr14:0.0;
   final risk=valid?entry-sl:0.0;
-  final tp1=valid?entry+1.5*risk:0.0, tp2=valid?entry+2*risk:0.0, tp3=valid?entry+2.5*risk:0.0;
+  final tp1=valid?entry+3.0*s.atr14:0.0;
+  final tp2=valid?entry+4.5*s.atr14:0.0;
+  final tp3=valid?entry+6.0*s.atr14:0.0;
   final change=numVal(instrument['change_pct']);
   String antiChaseReason='';
   if(change>=15)antiChaseReason='Kenaikan harian >=15%; hindari mengejar harga.';
@@ -285,7 +311,7 @@ StockAnalysis analyzeUsDaily(String symbol, List<Map<String,dynamic>> bars) {
   }).where((b) {
     final o=b['open'] as double, h=b['high'] as double;
     final l=b['low'] as double, c=b['close'] as double;
-    return o>0 && h>0 && l>0 && c>0 && h>=l && h>=o && h>=c && l<=o && l<=c;
+return o>0 && h>0 && l>0 && c>0 && h>=l && h>=o && h>=c && l<=o && l<=c;
   }).toList();
 
   if (clean.length < 220) {
@@ -295,14 +321,8 @@ StockAnalysis analyzeUsDaily(String symbol, List<Map<String,dynamic>> bars) {
   final closes=clean.map((b)=>b['close'] as double).toList();
   final close=closes.last;
   final e20=ema(closes,20), e50=ema(closes,50), e200=ema(closes,200);
-  final strength=rsi(closes);
-  final ranges=<double>[];
-  for (int i=max(1,clean.length-14); i<clean.length; i++) {
-    final h=clean[i]['high'] as double, l=clean[i]['low'] as double;
-    final prev=clean[i-1]['close'] as double;
-    ranges.add(max(h-l,max((h-prev).abs(),(l-prev).abs())).toDouble());
-  }
-  final atr=ranges.isEmpty?0.0:ranges.reduce((a,b)=>a+b)/ranges.length;
+  final strength=rsiWilder(closes);
+  final atr=atrWilder(clean);
   final volume=clean.last['volume'] as double;
   final volumeSlice=clean.skip(max(0,clean.length-20)).map((b)=>b['volume'] as double).where((v)=>v>0).toList();
   final avgVolume=volumeSlice.isEmpty?0.0:volumeSlice.reduce((a,b)=>a+b)/volumeSlice.length;
@@ -553,8 +573,8 @@ class BacktestTrade {
 class BacktestResult {
   final List<BacktestTrade> trades;
   final int wins, losses;
-  final double winRate, avgReturn, totalReturn, profitFactor;
-  BacktestResult(this.trades,this.wins,this.losses,this.winRate,this.avgReturn,this.totalReturn,this.profitFactor);
+  final double winRate, avgReturn, totalReturn, profitFactor, maxDrawdown;
+  BacktestResult(this.trades,this.wins,this.losses,this.winRate,this.avgReturn,this.totalReturn,this.profitFactor,this.maxDrawdown);
 }
 
 class BacktestEngine {
@@ -570,9 +590,9 @@ class BacktestEngine {
   static int validCount(List<Map<String,dynamic>> bars) => _clean(bars).length;
 
   // BEI: sinyal menggunakan evaluator yang sama dengan Screener (evaluateBeiTechnical).
-  static BacktestResult runBei(List<Map<String,dynamic>> source) {
+  static BacktestResult runBei(List<Map<String,dynamic>> source, {double roundTripCostPct=0}) {
     final clean=_clean(source); final trades=<BacktestTrade>[];
-    if(clean.length<52)return BacktestResult(trades,0,0,0,0,0,0);
+    if(clean.length<52)return BacktestResult(trades,0,0,0,0,0,0,0);
     for(int i=50;i<clean.length-1;i++){
       final history=clean.take(i+1).toList();
       final signal=evaluateBeiTechnical(history);
@@ -590,7 +610,7 @@ class BacktestEngine {
         if(hi>=tp){exit=tp;outcome='WIN';exitIndex=j;break;}
         if(j==last)exit=clean[j]['close'] as double;
       }
-      final pct=(exit-entry)/entry*100;
+      final pct=(exit-entry)/entry*100-roundTripCostPct;
       trades.add(BacktestTrade(entry,exit,pct,outcome,entryBar['date'] as DateTime?));
       i=exitIndex;
     }
@@ -598,33 +618,52 @@ class BacktestEngine {
   }
 
   // AS: logika lama dipertahankan tanpa perubahan parameter strategi.
-  static BacktestResult runUs(List<Map<String,dynamic>> bars) {
-    final clean=bars.map((b)=>{'open':_v(b,['open','o']),'high':_v(b,['high','h']),'low':_v(b,['low','l']),'close':_v(b,['close','c']),'date':_barDate(b)}).where((b)=>(b['close'] as double)>0&&(b['high'] as double)>0&&(b['low'] as double)>0).toList();
+  static BacktestResult runUs(List<Map<String,dynamic>> bars, {double roundTripCostPct=0}) {
+    final clean=bars.map((b)=>{'open':_v(b,['open','o']),'high':_v(b,['high','h']),'low':_v(b,['low','l']),'close':_v(b,['close','c']),'date':_barDate(b)}).where((b){
+      final o=b['open'] as double,h=b['high'] as double,l=b['low'] as double,c=b['close'] as double;
+      return h>0&&l>0&&c>0&&h>=l&&(o<=0||(h>=o&&l<=o))&&h>=c&&l<=c;
+    }).toList();
     final trades=<BacktestTrade>[];
-    if(clean.length<220)return BacktestResult(trades,0,0,0,0,0,0);
+    if(clean.length<220)return BacktestResult(trades,0,0,0,0,0,0,0);
     for(int i=200;i<clean.length-1;i++){
       final closes=clean.take(i+1).map((b)=>b['close'] as double).toList();
-      final c=closes.last,e20=ema(closes,20),e50=ema(closes,50),e200=ema(closes,200),r=rsi(closes);
+      final c=closes.last,e20=ema(closes,20),e50=ema(closes,50),e200=ema(closes,200),r=rsiWilder(closes);
       if(!(c>e20&&e20>e50&&e50>e200&&r>=50&&r<=70))continue;
-      final ranges=<double>[];for(int j=i-13;j<=i;j++){final h=clean[j]['high'] as double,l=clean[j]['low'] as double,prev=clean[j-1]['close'] as double;ranges.add(max(h-l,max((h-prev).abs(),(l-prev).abs())).toDouble());}
-      final atr=ranges.reduce((a,b)=>a+b)/ranges.length;if(atr<=0)continue;
+      final atr=atrWilder(clean.take(i+1).toList());if(atr<=0)continue;
       final entryBar=clean[i+1];final entry=(entryBar['open'] as double)>0?(entryBar['open'] as double):c;
-      final sl=entry-1.5*atr,tp=entry+3*atr;double exit=entry;String outcome='EXPIRED';int exitIndex=min(i+21,clean.length-1);
-      for(int j=i+1;j<=exitIndex;j++){final hi=clean[j]['high'] as double,lo=clean[j]['low'] as double;if(lo<=sl){exit=sl;outcome='LOSS';exitIndex=j;break;}if(hi>=tp){exit=tp;outcome='WIN';exitIndex=j;break;}if(j==exitIndex)exit=clean[j]['close'] as double;}
-      trades.add(BacktestTrade(entry,exit,(exit-entry)/entry*100,outcome,entryBar['date'] as DateTime?));i=exitIndex;
+      final sl=entry-1.5*atr,tp=entry+3*atr;double exit=entry;String outcome='EXPIRED';int exitIndex=min(i+20,clean.length-1);
+      for(int j=i+1;j<=exitIndex;j++){
+        final hi=clean[j]['high'] as double,lo=clean[j]['low'] as double,op=clean[j]['open'] as double;
+        // Fill konservatif untuk gap; jika SL dan TP tersentuh pada candle sama, SL dahulu.
+        if(lo<=sl){exit=op>0&&op<sl?op:sl;outcome='LOSS';exitIndex=j;break;}
+        if(hi>=tp){exit=tp;outcome='WIN';exitIndex=j;break;}
+        if(j==exitIndex)exit=clean[j]['close'] as double;
+      }
+      trades.add(BacktestTrade(entry,exit,(exit-entry)/entry*100-roundTripCostPct,outcome,entryBar['date'] as DateTime?));i=exitIndex;
     }
     return _summarize(trades);
   }
   static BacktestResult _summarize(List<BacktestTrade> trades){
     final wins=trades.where((t)=>t.pnlPct>0).length,losses=trades.where((t)=>t.pnlPct<=0).length;
-    final sum=trades.fold<double>(0,(a,t)=>a+t.pnlPct),grossWin=trades.where((t)=>t.pnlPct>0).fold<double>(0,(a,t)=>a+t.pnlPct),grossLoss=trades.where((t)=>t.pnlPct<0).fold<double>(0,(a,t)=>a+t.pnlPct.abs());
-    return BacktestResult(trades,wins,losses,trades.isEmpty?0:wins/trades.length*100,trades.isEmpty?0:sum/trades.length,sum,grossLoss==0?(grossWin>0?999:0):grossWin/grossLoss);
+    final sum=trades.fold<double>(0,(a,t)=>a+t.pnlPct);
+    final equity=trades.fold<double>(1.0,(a,t)=>a*(1+t.pnlPct/100));
+    final grossWin=trades.where((t)=>t.pnlPct>0).fold<double>(0,(a,t)=>a+t.pnlPct);
+    final grossLoss=trades.where((t)=>t.pnlPct<0).fold<double>(0,(a,t)=>a+t.pnlPct.abs());
+    var curve=1.0, peak=1.0, maxDd=0.0;
+    for(final trade in trades){
+      curve*=1+trade.pnlPct/100;
+      if(curve>peak)peak=curve;
+      if(peak>0){final dd=(peak-curve)/peak*100;if(dd>maxDd)maxDd=dd;}
+    }
+    return BacktestResult(trades,wins,losses,trades.isEmpty?0:wins/trades.length*100,
+      trades.isEmpty?0:sum/trades.length,(equity-1)*100,
+      grossLoss==0?(grossWin>0?999:0):grossWin/grossLoss,maxDd);
   }
 }
 
 class BacktestPage extends StatefulWidget { const BacktestPage({super.key}); @override State<BacktestPage> createState()=>_BacktestPageState(); }
 class _BacktestPageState extends State<BacktestPage> {
-  final api=ApiService(); final symbolCtrl=TextEditingController(text:'BBCA');
+  final api=ApiService(); final symbolCtrl=TextEditingController(text:'BBCA'); final costCtrl=TextEditingController(text:'0.00');
   String market='BEI'; bool loading=false; String error=''; BacktestResult? result; int barsCount=0;
   Future<List<Map<String,dynamic>>> _usHistory(String ticker) async {
     final encoded=Uri.encodeComponent(ticker.toUpperCase());
@@ -647,14 +686,16 @@ class _BacktestPageState extends State<BacktestPage> {
     setState(() { loading=true; error=''; result=null; barsCount=0; });
     try {
       final rows=market=='BEI'?await api.daily(ticker):await _usHistory(ticker);
-      final r=market=='BEI'?BacktestEngine.runBei(rows):BacktestEngine.runUs(rows);
+      final cost=double.tryParse(costCtrl.text.replaceAll(',', '.'));
+      if(cost==null||cost<0||cost>20)throw Exception('Masukkan biaya total transaksi 0 sampai 20 persen dengan angka yang valid.');
+      final r=market=='BEI'?BacktestEngine.runBei(rows,roundTripCostPct:cost):BacktestEngine.runUs(rows,roundTripCostPct:cost);
       final validBars=market=='BEI'?BacktestEngine.validCount(rows):rows.where((b)=>numVal(b['close'])>0&&numVal(b['high'])>0&&numVal(b['low'])>0).length;
       final minBars=market=='BEI'?52:220;
       if(mounted)setState(() { barsCount=validBars; result=r; if(validBars<minBars) error='Data hanya $validBars candle valid. Minimal $minBars candle untuk metode ${market=='BEI'?'adaptif BEI':'teknikal AS'}.'; });
     } catch(e){if(mounted)setState(()=>error=e.toString().replaceFirst('Exception: ',''));}
     finally{if(mounted)setState(()=>loading=false);}
   }
-  @override void dispose(){symbolCtrl.dispose();super.dispose();}
+  @override void dispose(){symbolCtrl.dispose();costCtrl.dispose();super.dispose();}
   @override Widget build(BuildContext context)=>ListView(padding:const EdgeInsets.all(18),children:[
     const PageTitle(title:'Backtest & Probability',subtitle:'Uji strategi screener pada data historis, bukan prediksi pasti'),const SizedBox(height:14),
     _panel(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
@@ -662,6 +703,8 @@ class _BacktestPageState extends State<BacktestPage> {
       SegmentedButton<String>(segments:const [ButtonSegment(value:'BEI',label:Text('BEI')),ButtonSegment(value:'AS',label:Text('Amerika'))],selected:{market},onSelectionChanged:(v)=>setState(()=>market=v.first)),
       const SizedBox(height:12),Text(market=='BEI'?'METODE BEI: ADAPTIF (BREAKOUT • PULLBACK • TREND • MOMENTUM)':'METODE AS: TEKNIKAL LAMA (TIDAK DIUBAH)',style:const TextStyle(color:teal,fontWeight:FontWeight.w900,fontSize:11)),
       const SizedBox(height:12),TextField(controller:symbolCtrl,textCapitalization:TextCapitalization.characters,decoration:InputDecoration(labelText:market=='BEI'?'Kode saham (contoh BBCA)':'Ticker AS (contoh AAPL)',hintText:market=='BEI'?'BBCA':'AAPL',border:const OutlineInputBorder())),
+      const SizedBox(height:10),TextField(controller:costCtrl,keyboardType:const TextInputType.numberWithOptions(decimal:true),decoration:const InputDecoration(labelText:'Biaya total transaksi pulang-pergi (%)',hintText:'Contoh: isi sesuai fee + pajak + slippage broker',border:OutlineInputBorder())),
+      const SizedBox(height:5),const Text('Isi biaya berdasarkan broker dan pasar yang diuji. Nilai 0 berarti hasil belum dikurangi biaya.',style:TextStyle(color:muted,fontSize:10)),
       const SizedBox(height:12),SizedBox(width:double.infinity,child:FilledButton.icon(onPressed:loading?null:runBacktest,icon:loading?const SizedBox(width:16,height:16,child:CircularProgressIndicator(strokeWidth:2)):const Icon(Icons.play_arrow),label:Text(loading?'Menjalankan backtest...':'Jalankan backtest'))),
       const SizedBox(height:8),Text(market=='BEI'?'BEI: mesin adaptif bersama Screener. Minimal 50 candle valid; strategi dipilih dari breakout, pullback, trend, atau momentum. Entry candle berikutnya; SL 1,5 ATR; TP 3 ATR; horizon 15 candle.':'AS: aturan lama dipertahankan (EMA20 > EMA50 > EMA200, RSI 50–70; SL 1,5 ATR; TP 3 ATR; horizon 20 candle).',style:const TextStyle(color:muted,fontSize:10,height:1.5)),
     ])),
@@ -671,11 +714,12 @@ class _BacktestPageState extends State<BacktestPage> {
       if(result!.trades.isEmpty) const InfoBox('Tidak ditemukan sinyal yang memenuhi kriteria pada rentang data ini.'),
       if(result!.trades.isNotEmpty)...[
         _panel(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[const Text('PROBABILITAS HISTORIS MENANG',style:TextStyle(color:muted,fontSize:10)),const SizedBox(height:5),Text('${result!.winRate.toStringAsFixed(1)}%',style:const TextStyle(fontSize:34,fontWeight:FontWeight.w900,color:teal)),Text('${result!.wins} menang • ${result!.losses} kalah • ${result!.trades.length} transaksi',style:const TextStyle(color:muted,fontSize:11))])),
-        const SizedBox(height:8),Row(children:[_statBox('Rata-rata return','${result!.avgReturn.toStringAsFixed(2)}%'),const SizedBox(width:8),_statBox('Total return','${result!.totalReturn.toStringAsFixed(2)}%'),const SizedBox(width:8),_statBox('Profit factor',result!.profitFactor>=999?'∞':result!.profitFactor.toStringAsFixed(2))]),
+        const SizedBox(height:8),Row(children:[_statBox('Expectancy','${result!.avgReturn.toStringAsFixed(2)}%'),const SizedBox(width:8),_statBox('Return majemuk','${result!.totalReturn.toStringAsFixed(2)}%'),const SizedBox(width:8),_statBox('Profit factor',result!.profitFactor>=999?'∞':result!.profitFactor.toStringAsFixed(2))]),
+        const SizedBox(height:8),_statBox('Max drawdown','${result!.maxDrawdown.toStringAsFixed(2)}%'),
         const SizedBox(height:10),const Text('RIWAYAT SIMULASI',style:TextStyle(color:teal,fontWeight:FontWeight.w900,fontSize:11)),
         ...result!.trades.reversed.take(30).map((t)=>_panel(child:Row(children:[Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(t.entryDate==null?'Tanggal tidak tersedia':t.entryDate!.toIso8601String().substring(0,10),style:const TextStyle(fontWeight:FontWeight.w800)),Text('Entry ${t.entry.toStringAsFixed(2)} → Exit ${t.exit.toStringAsFixed(2)}',style:const TextStyle(color:muted,fontSize:10))])),Text('${t.pnlPct>=0?'+':''}${t.pnlPct.toStringAsFixed(2)}%',style:TextStyle(color:t.pnlPct>0?green:red,fontWeight:FontWeight.w900))]))),
       ],
-      const InfoBox('Win rate adalah frekuensi hasil positif pada simulasi historis untuk ticker dan aturan ini. Bukan peluang pasti transaksi berikutnya. Belum memasukkan fee, pajak, slippage, suspensi, corporate action, dan survivorship bias; hasil tidak boleh dianggap sebagai jaminan profit.'),
+      const InfoBox('Win rate adalah frekuensi hasil positif pada simulasi historis untuk ticker dan aturan ini. Bukan peluang pasti transaksi berikutnya. Biaya total pulang-pergi hanya dikurangi jika kamu mengisinya. Data belum menyesuaikan suspensi, corporate action, dan survivorship bias; hasil bukan jaminan profit.'),
     ],
   ]);
 }
